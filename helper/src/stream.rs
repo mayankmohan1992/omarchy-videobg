@@ -73,6 +73,33 @@ fn curl_binary() -> String {
     }
 }
 
+fn nvpaper_binary() -> String {
+    format!("{}/nvpaper", paths().bin_dir)
+}
+
+fn renderer_config() -> (String, String) {
+    let data = read_json_obj(&paths().config_file);
+    let renderer = data
+        .get("streamRenderer")
+        .and_then(|v| v.as_str())
+        .unwrap_or("nvpaper")
+        .trim()
+        .to_ascii_lowercase();
+    let gpu = data
+        .get("rendererGpu")
+        .and_then(|v| v.as_str())
+        .unwrap_or("amd")
+        .trim()
+        .to_string();
+    let renderer = if renderer == "mpvpaper" { "mpvpaper".to_string() } else { "nvpaper".to_string() };
+    let gpu = if gpu.is_empty() { "amd".to_string() } else { gpu };
+    (renderer, gpu)
+}
+
+fn use_nvpaper() -> bool {
+    renderer_config().0 == "nvpaper" && is_exec(Path::new(&nvpaper_binary()))
+}
+
 fn valid_media_url(url: &str) -> bool {
     if !url.starts_with("https://") || url.len() > 8192 {
         return false;
@@ -572,17 +599,34 @@ fn pid_remove() {
     let _ = fs::remove_file(&paths().pidfile);
 }
 
+fn process_args(pid: i32) -> Vec<String> {
+    if pid <= 1 {
+        return Vec::new();
+    }
+    match fs::read(format!("/proc/{}/cmdline", pid)) {
+        Ok(raw) => raw
+            .split(|b| *b == 0)
+            .map(|s| String::from_utf8_lossy(s).to_string())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn is_nvpaper_process(pid: i32) -> bool {
+    let bin = nvpaper_binary();
+    process_args(pid)
+        .iter()
+        .any(|arg| arg.contains(&bin) || basename(arg) == "nvpaper")
+}
+
 pub fn is_our_process(pid: i32) -> bool {
     if pid <= 1 {
         return false;
     }
-    let raw = match fs::read(format!("/proc/{}/cmdline", pid)) {
-        Ok(r) => r,
-        Err(_) => return false,
-    };
-    let mpvpaper = &paths().mpvpaper;
-    let parts: Vec<String> = raw.split(|b| *b == 0).map(|s| String::from_utf8_lossy(s).to_string()).collect();
-    parts.iter().any(|arg| arg.contains(mpvpaper.as_str()) || basename(arg) == "mpvpaper")
+    let mpvpaper = paths().mpvpaper.clone();
+    process_args(pid)
+        .iter()
+        .any(|arg| arg.contains(&mpvpaper) || basename(arg) == "mpvpaper" || arg.contains(&nvpaper_binary()) || basename(arg) == "nvpaper")
 }
 
 fn kill_stream() {
@@ -704,6 +748,19 @@ fn write_current(video_id: &str) {
         &json!({
             "videoId": video_id,
             "url": format!("https://www.youtube.com/watch?v={}", video_id),
+            "updatedAt": now_ms(),
+        }),
+    );
+}
+
+fn write_current_local(path: &str) {
+    ensure_dirs();
+    let _ = write_json_atomic(
+        &paths().current_file,
+        &json!({
+            "videoId": "",
+            "path": path,
+            "url": "",
             "updatedAt": now_ms(),
         }),
     );
@@ -959,7 +1016,54 @@ fn apply_http_headers(headers: &Map<String, Value>) {
     mpv_set("http-header-fields", Value::Array(mpv_header_fields(&safe)));
 }
 
-fn spawn_mpvpaper(url: &str, headers: &Map<String, Value>) -> (i32, String) {
+fn spawn_nvpaper(url: &str, headers: &Map<String, Value>) -> (i32, String) {
+    let p = paths();
+    let bin = nvpaper_binary();
+    if !Path::new(&bin).is_file() || !is_exec(Path::new(&bin)) {
+        return (0, "pure renderer binary (nvpaper) is missing".into());
+    }
+    ensure_dirs();
+    let _ = fs::remove_file(&p.socket);
+    let (_, gpu) = renderer_config();
+    let mut argv = vec![
+        bin,
+        url.to_string(),
+        "--input-ipc-server".into(),
+        p.socket.clone(),
+        "--mute".into(),
+        "--gpu".into(),
+        gpu,
+    ];
+    let safe = clean_headers(Some(&Value::Object(headers.clone())));
+    let ua = header_string(&safe, "User-Agent");
+    if !ua.is_empty() {
+        argv.push("--user-agent".into());
+        argv.push(ua);
+    }
+    for field in mpv_header_fields(&safe) {
+        if let Some(text) = field.as_str() {
+            argv.push("--header".into());
+            argv.push(text.to_string());
+        }
+    }
+    match spawn_detached(&argv, Some(&p.logfile), Some(&p.state_dir)) {
+        Ok(child) => {
+            let pid = child.id() as i32;
+            pid_write(pid);
+            (pid, String::new())
+        }
+        Err(e) => (0, clean_error(&e.to_string())),
+    }
+}
+
+fn spawn_renderer(url: &str, headers: &Map<String, Value>) -> (i32, String) {
+    if use_nvpaper() {
+        return spawn_nvpaper(url, headers);
+    }
+    spawn_mpvpaper_legacy(url, headers)
+}
+
+fn spawn_mpvpaper_legacy(url: &str, headers: &Map<String, Value>) -> (i32, String) {
     let p = paths();
     if !Path::new(&p.mpvpaper).is_file() || !is_exec(Path::new(&p.mpvpaper)) {
         return (0, "streaming renderer binary is missing".into());
@@ -1056,7 +1160,10 @@ fn cmd_start(args: &[String]) -> i32 {
         let headers = resolved.get("headers").and_then(|v| v.as_object()).cloned().unwrap_or_default();
 
         let pid = pid_read();
-        if is_our_process(pid) && Path::new(&paths().socket).exists() {
+        if is_our_process(pid)
+            && (!use_nvpaper() || is_nvpaper_process(pid))
+            && Path::new(&paths().socket).exists()
+        {
             let snap = snapshot_state();
             if snap.ipc {
                 touched = true;
@@ -1091,7 +1198,7 @@ fn cmd_start(args: &[String]) -> i32 {
         }
         touched = true;
         write_current(vid);
-        let (new_pid, err) = spawn_mpvpaper(&video_url, &headers);
+        let (new_pid, err) = spawn_renderer(&video_url, &headers);
         if new_pid == 0 {
             last_error = if err.is_empty() { "could not start streaming renderer".into() } else { err };
             drop_url_cache(vid);
@@ -1112,6 +1219,82 @@ fn cmd_start(args: &[String]) -> i32 {
         kill_stream();
     }
     err_json(if last_error.is_empty() { "could not start YouTube stream" } else { &last_error });
+    1
+}
+
+fn cmd_start_file(args: &[String]) -> i32 {
+    if args.is_empty() {
+        err_json("missing video path");
+        return 1;
+    }
+    let path = &args[0];
+    if !path.starts_with('/')
+        || path.len() > 4096
+        || path.contains('\0')
+        || !Path::new(path).is_file()
+    {
+        err_json("video file not found");
+        return 1;
+    }
+    let muted = args.get(1).and_then(|s| parse_bool_arg(s)).unwrap_or(true);
+    let paused = args.get(2).and_then(|s| parse_bool_arg(s)).unwrap_or(false);
+    if !use_nvpaper() {
+        err_json("pure renderer (nvpaper) is not available");
+        return 1;
+    }
+    ensure_dirs();
+    let mut last_error = String::new();
+    for attempt in 0..START_ATTEMPTS {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(250));
+        }
+        let pid = pid_read();
+        if is_nvpaper_process(pid) && Path::new(&paths().socket).exists() {
+            let snap = snapshot_state();
+            if snap.ipc {
+                write_current_local(path);
+                let mut loaded = false;
+                let mut load_error = "could not give the local video to nvpaper".to_string();
+                if mpv_command(vec![json!("loadfile"), json!(path), json!("replace")]) {
+                    let (ok, err) = wait_loaded(path, pid, 8.0, true);
+                    loaded = ok;
+                    if !err.is_empty() {
+                        load_error = err;
+                    }
+                }
+                if loaded {
+                    apply_controls(Some(muted), Some(paused));
+                    out_json(&json!({"ok": true, "reused": true, "videoId": "", "pid": pid}));
+                    return 0;
+                }
+                last_error = load_error;
+                if is_nvpaper_process(pid) {
+                    continue;
+                }
+            }
+        }
+        if is_our_process(pid) {
+            kill_stream();
+        } else {
+            pid_remove();
+        }
+        write_current_local(path);
+        let headers = Map::new();
+        let (new_pid, err) = spawn_nvpaper(path, &headers);
+        if new_pid == 0 {
+            last_error = if err.is_empty() { "could not start pure renderer".into() } else { err };
+            continue;
+        }
+        let (loaded, err) = wait_loaded(path, new_pid, START_TIMEOUT, false);
+        if loaded {
+            apply_controls(Some(muted), Some(paused));
+            out_json(&json!({"ok": true, "reused": false, "videoId": "", "pid": new_pid}));
+            return 0;
+        }
+        last_error = if err.is_empty() { "local video did not start".into() } else { err };
+        kill_stream();
+    }
+    err_json(if last_error.is_empty() { "could not play local video" } else { &last_error });
     1
 }
 
@@ -1243,6 +1426,7 @@ pub fn main(args: &[String]) -> i32 {
     let rest = &args[1..];
     match cmd {
         "start" => cmd_start(rest),
+        "start-file" => cmd_start_file(rest),
         "resolve" => cmd_resolve(rest),
         "prefetch" => cmd_prefetch(rest),
         "stop" => cmd_stop(),
