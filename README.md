@@ -20,12 +20,20 @@ control panel in the bottom-right corner of the desktop.
 GPLv3; license in `bin/MPVPAPER-LICENSE`) so no system package or sudo install
 is needed.
 
+The three helpers (`bin/videobg`, `bin/youtube`, `bin/stream`) are one small
+Rust binary (`bin/videobg-helper`, source in `helper/`) dispatched by
+the name it is invoked as. They keep the shell responsive: a status poll costs
+under a millisecond instead of ~50 ms of Python startup, and launch uses a few
+MB instead of 20–37 MB per transient process. To rebuild after editing
+`helper/src/`: `cd helper && cargo build --release && cp target/release/videobg-helper ../bin/`.
+
 ## Using the panel
 
 A filmstrip icon in the top bar (right section, next to the tray) is the
 on/off switch: **left-click** turns the video background on or off (turning it
-on starts the last video again), **right-click** opens the picker. It turns
-the accent colour while video is on. The collapsed pill sits on the desktop
+on starts the last video again), **middle-click** pauses/resumes, **right-click**
+opens the picker. It turns the accent colour while video is on. Right-click a
+saved YouTube playlist chip in the picker to forget it. The collapsed pill sits on the desktop
 layer in the bottom-right corner, so it stays behind windows like a desktop
 widget. Its picker opens in the Top layer over windows (also from
 `SUPER + ALT + V`), and clicking outside closes it. From a terminal:
@@ -101,7 +109,8 @@ picker.
   "autoAdvance": true,
   "loopPlaylist": true,
   "youtubeQuality": "720p",
-  "cacheRetentionDays": 30
+  "cacheRetentionDays": 30,
+  "streamCacheMb": 64
 }
 ```
 
@@ -116,6 +125,9 @@ picker.
   H.264/MP4 + AAC for hardware decode. Resolution time is roughly the same
   across these heights (the `android_vr` client is faster but only offers
   combined 360p; the default client is used for quality).
+- `streamCacheMb` (default `64`, range 8–2048): mpv demuxer cache cap for the
+  streaming background (`--demuxer-max-bytes`); the back-cache gets a quarter
+  of it. Lower uses less for long streams; higher buffers more on flaky links.
 - `cacheRetentionDays` (default `30`): our YouTube cache is pruned at startup
   and once a day. Any file under `~/.cache/videobg/youtube/` whose video was
   not played in that many days (based on last-played time in history, or file

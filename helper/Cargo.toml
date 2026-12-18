@@ -1,0 +1,15 @@
+[package]
+name = "videobg-helper"
+version = "1.4.0"
+edition = "2021"
+
+[dependencies]
+libc = "0.2"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -51,6 +51,10 @@ BarWidget {
     root.run("omarchy-shell videobg show")
   }
 
+  function togglePaused() {
+    root.run("omarchy-shell videobg " + (root.backgroundPaused ? "resume" : "pause"))
+  }
+
   FileView {
     id: stateFile
     path: root.statePath
@@ -80,11 +84,12 @@ BarWidget {
     fontSize: Style.bar.iconFont
     active: root.backgroundOn
     activeColor: Commons.Color.accent
-    tooltipText: root.backgroundOn
-      ? strings.t("bar.tooltipOn")
-      : strings.t("bar.tooltipOff")
+    tooltipText: !root.backgroundOn
+      ? strings.t("bar.tooltipOff")
+      : (root.backgroundPaused ? strings.t("bar.tooltipPaused") : strings.t("bar.tooltipOn"))
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.openPicker()
+      else if (buttonCode === Qt.MiddleButton) root.togglePaused()
       else root.toggleBackground()
     }
   }

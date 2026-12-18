@@ -52,6 +52,7 @@
   "status.startingStream": "Starting YouTube stream…",
   "status.streamError": "Could not stream this YouTube video",
   "status.streamStopped": "The video stream stopped",
-  "bar.tooltipOn": "Video background — on · click to turn off · right-click for the picker",
-  "bar.tooltipOff": "Video background — off · click to turn on · right-click for the picker"
+  "bar.tooltipOn": "Video background — on · left-click off · middle-click pause · right-click picker",
+  "bar.tooltipOff": "Video background — off · left-click to start · right-click picker",
+  "bar.tooltipPaused": "Video background — paused · middle-click resume · left-click off · right-click picker"
 }

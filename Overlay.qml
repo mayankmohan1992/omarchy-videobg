@@ -657,7 +657,7 @@ Item {
     root.linkPending = true
     root.linkEntry = null
     root.linkError = ""
-    linkProc.command = [root.python, root.youtubeHelper, "link", text]
+    linkProc.command = [root.youtubeHelper, "link", text]
     linkProc.running = true
   }
 
@@ -676,7 +676,7 @@ Item {
     root.searchJobText = text
     root.searching = true
     root.searchError = ""
-    searchProc.command = [root.python, root.youtubeHelper, "search", text]
+    searchProc.command = [root.youtubeHelper, "search", text]
     searchProc.running = true
   }
 
@@ -726,7 +726,7 @@ Item {
     root.playlistJobId = pid
     root.note = ""
     root.noteIsError = false
-    playlistProc.command = [root.python, root.youtubeHelper, "playlist", pid]
+    playlistProc.command = [root.youtubeHelper, "playlist", pid]
     playlistProc.running = true
   }
 
@@ -735,7 +735,7 @@ Item {
     if (rememberProc.running || root.streamStarting || root.streamTransition) return
     root.rememberJob = result
     rememberProc.command = [
-      root.python, root.youtubeHelper, "remember",
+      root.youtubeHelper, "remember",
       String(result.videoId), String(result.title || ""),
       String(result.channel || ""), String(result.duration || "")
     ]
@@ -744,7 +744,7 @@ Item {
 
   function removeHistoryEntry(id) {
     if (!id || removeProc.running) return
-    removeProc.command = [root.python, root.youtubeHelper, "remove", String(id)]
+    removeProc.command = [root.youtubeHelper, "remove", String(id)]
     removeProc.running = true
   }
 
@@ -839,7 +839,7 @@ Item {
     if (keys.length === 0) return
     var patch = root.persistQueue
     root.persistQueue = ({})
-    var cmd = [root.python, root.helper, "set"]
+    var cmd = [root.helper, "set"]
     for (var i = 0; i < keys.length; i++) {
       var key = keys[i]
       var value = patch[key]
@@ -1065,13 +1065,13 @@ Item {
     if (q.length === 0) return
     var next = q[0]
     root.streamAuxQueue = q.slice(1)
-    streamAuxProc.command = [root.python, root.streamHelper].concat(next)
+    streamAuxProc.command = [root.streamHelper].concat(next)
     streamAuxProc.running = true
   }
 
   function touchHistory(info) {
     if (!info || !info.videoId) return
-    var cmd = [root.python, root.youtubeHelper, "touch", String(info.videoId),
+    var cmd = [root.youtubeHelper, "touch", String(info.videoId),
       String(info.name || info.title || ""), String(info.channel || ""), String(info.duration || "")]
     if (touchProc.running) {
       root.pendingTouchJob = cmd
@@ -1126,7 +1126,7 @@ Item {
     }
     if (fresh.length === 0) return
     root.prefetchRequested = requested
-    Quickshell.execDetached([root.python, root.streamHelper, "prefetch"].concat(fresh))
+    Quickshell.execDetached([root.streamHelper, "prefetch"].concat(fresh))
   }
 
   function prefetchOnHover(videoId) {
@@ -1157,6 +1157,14 @@ Item {
       if (vid) ids.push(vid)
     }
     if (ids.length > 0) root.prefetchVideos(ids)
+  }
+
+  function forgetYoutubePlaylist(playlist) {
+    if (!playlist || forgetPlaylistProc.running) return
+    var id = String(playlist.id || playlist.playlistId || "")
+    if (id === "") return
+    forgetPlaylistProc.command = [root.youtubeHelper, "forget-playlist", id]
+    forgetPlaylistProc.running = true
   }
 
   function prefetchNextAfter(videoId) {
@@ -1275,7 +1283,7 @@ Item {
     // picker's focus grab; keep the picker open and re-prime its focus.
     root.keepPickerFocusUntil = Date.now() + 1500
     streamStartProc.command = [
-      root.python, root.streamHelper, "start", job.videoId,
+      root.streamHelper, "start", job.videoId,
       job.desiredMuted ? "1" : "0", job.desiredPaused ? "1" : "0"
     ]
     streamStartProc.running = true
@@ -1560,7 +1568,7 @@ Item {
     root.pendingReapply = false
     root.lastReapplyAt = root.lastSwitchAt
     root.statusFailedPath = ""
-    setBgProc.command = [root.python, root.helper, "set-bg", job.path]
+    setBgProc.command = [root.helper, "set-bg", job.path]
     setBgProc.running = true
   }
 
@@ -1636,7 +1644,7 @@ Item {
 
   function runMuteJob(job) {
     root.muteJob = job
-    muteProc.command = [root.python, root.helper, "mute", job.muted ? "1" : "0", job.base]
+    muteProc.command = [root.helper, "mute", job.muted ? "1" : "0", job.base]
     muteProc.running = true
   }
 
@@ -1909,7 +1917,7 @@ Item {
 
   Component.onDestruction: {
     if (root.appState.enabled === true) {
-      Quickshell.execDetached([root.python, root.helper, "cleanup", root.pluginId])
+      Quickshell.execDetached([root.helper, "cleanup", root.pluginId])
     }
   }
 
@@ -1917,7 +1925,7 @@ Item {
 
   Process {
     id: stateProc
-    command: [root.python, root.helper, "state"]
+    command: [root.helper, "state"]
     stdout: StdioCollector { id: stateOut }
     onExited: function(code) {
       if (code !== 0) {
@@ -1946,7 +1954,7 @@ Item {
 
   Process {
     id: savePrevProc
-    command: [root.python, root.helper, "save-previous"]
+    command: [root.helper, "save-previous"]
     stdout: StdioCollector { id: savePrevOut }
     onExited: function(code) {
       var data = ({})
@@ -1957,7 +1965,7 @@ Item {
 
   Process {
     id: restoreProc
-    command: [root.python, root.helper, "restore"]
+    command: [root.helper, "restore"]
     stdout: StdioCollector { id: restoreOut }
     onExited: function(code) {
       var data = ({})
@@ -2083,7 +2091,7 @@ Item {
 
   Process {
     id: scanProc
-    command: [root.python, root.helper, "scan"]
+    command: [root.helper, "scan"]
     stdout: StdioCollector { id: scanOut }
     onExited: function(code) {
       root.handleScan(code, String(scanOut.text || ""))
@@ -2109,7 +2117,7 @@ Item {
 
   Process {
     id: historyProc
-    command: [root.python, root.youtubeHelper, "history"]
+    command: [root.youtubeHelper, "history"]
     stdout: StdioCollector { id: historyOut }
     onExited: function(code) {
       var data = root.parseJson(historyOut.text)
@@ -2121,7 +2129,7 @@ Item {
 
   Process {
     id: ytPlaylistsProc
-    command: [root.python, root.youtubeHelper, "playlists"]
+    command: [root.youtubeHelper, "playlists"]
     stdout: StdioCollector { id: ytPlaylistsOut }
     onExited: function(code) {
       var data = root.parseJson(ytPlaylistsOut.text)
@@ -2132,8 +2140,21 @@ Item {
   }
 
   Process {
+    id: forgetPlaylistProc
+    stdout: StdioCollector { id: forgetPlaylistOut }
+    onExited: function(code) {
+      var data = root.parseJson(forgetPlaylistOut.text)
+      if (data && data.ok && Array.isArray(data.playlists)) root.ytPlaylists = data.playlists
+      if (String(root.browsePlaylistId || "").indexOf("ytpl:") === 0 && root.findPlaylist(root.browsePlaylistId) === null) {
+        root.browsePlaylistId = "all"
+      }
+      root.note = root.noteIsError ? root.note : ""
+    }
+  }
+
+  Process {
     id: stillProc
-    command: [root.python, root.helper, "show-still"]
+    command: [root.helper, "show-still"]
     stdout: StdioCollector { id: stillOut }
     onExited: function(code) {
       root.handleStillDone(code, String(stillOut.text || ""))
@@ -2150,7 +2171,7 @@ Item {
 
   Process {
     id: startupStreamProc
-    command: [root.python, root.streamHelper, "status"]
+    command: [root.streamHelper, "status"]
     stdout: StdioCollector { id: startupStreamOut }
     onExited: function(code) {
       root.handleStartupStreamStatus(String(startupStreamOut.text || ""))
@@ -2167,7 +2188,7 @@ Item {
 
   Process {
     id: streamStopProc
-    command: [root.python, root.streamHelper, "stop"]
+    command: [root.streamHelper, "stop"]
     stdout: StdioCollector { id: streamStopOut }
     onExited: function(code) {
       root.handleStreamStopDone()
@@ -2176,7 +2197,7 @@ Item {
 
   Process {
     id: streamStatusProc
-    command: [root.python, root.streamHelper, "status"]
+    command: [root.streamHelper, "status"]
     stdout: StdioCollector { id: streamStatusOut }
     onExited: function(code) {
       root.handleStreamStatus(String(streamStatusOut.text || ""))
@@ -2210,7 +2231,7 @@ Item {
 
   Process {
     id: pruneProc
-    command: [root.python, root.youtubeHelper, "prune"]
+    command: [root.youtubeHelper, "prune"]
     stdout: StdioCollector { id: pruneOut }
     onExited: function(code) {
       var data = root.parseJson(pruneOut.text)
@@ -2356,7 +2377,7 @@ Item {
 
   Timer {
     id: inputTimer
-    interval: 400
+    interval: 260
     repeat: false
     onTriggered: root.handleInputTimer()
   }
@@ -2782,6 +2803,7 @@ Item {
             required property var modelData
             readonly property bool chosen: String(modelData.id) === String(root.browsePlaylistId)
             readonly property string label: root.playlistDisplayName(modelData)
+            readonly property bool youtubeChip: String(modelData.id || "").indexOf("ytpl:") === 0
 
             width: Math.min(Style.space(170), chipMetrics.advanceWidth + Style.space(16))
             height: root.chipHeight
@@ -2813,7 +2835,11 @@ Item {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: {
+              onClicked: function(mouse) {
+                if (mouse.button === Qt.RightButton) {
+                  if (chip.youtubeChip) root.forgetYoutubePlaylist(chip.modelData)
+                  return
+                }
                 root.browsePlaylistId = String(chip.modelData.id)
                 root.hoverHint = ""
                 Qt.callLater(function() { root.prefetchVisibleRows() })
