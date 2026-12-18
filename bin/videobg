@@ -1,0 +1,713 @@
+#!/usr/bin/python3
+"""Helper for the mayank.videobg Omarchy shell plugin.
+
+All filesystem state lives outside the plugin folder:
+  ~/.local/state/omarchy/videobg/state.json
+  ~/.config/omarchy/videobg/config.json
+  ~/.local/share/videobg/library/
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HOME = os.environ.get("HOME", os.path.expanduser("~"))
+STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state")
+STATE_DIR = os.path.join(STATE_HOME, "omarchy", "videobg")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+CONFIG_DIR = os.path.join(CONFIG_HOME, "omarchy", "videobg")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+LIBRARY_DIR = os.path.join(DATA_HOME, "videobg", "library")
+BG_LINK = os.path.join(STATE_HOME, "omarchy", "current", "background")
+THEME_BG_DIR = os.path.join(STATE_HOME, "omarchy", "current", "theme", "backgrounds")
+
+VIDEO_EXTS = (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+
+MAX_DIRS = 32
+MAX_DEPTH = 2
+MAX_ENTRIES = 12000
+MAX_VIDEOS = 1500
+MAX_M3U_BYTES = 256 * 1024
+MAX_M3U_ENTRIES = 500
+MAX_PATH_LEN = 4096
+
+STATE_STRING_KEYS = ("video", "playlist", "previousBackground")
+STATE_BOOL_KEYS = ("enabled", "muted", "paused", "loopPlaylist")
+
+
+def default_config():
+    return {
+        "directories": [LIBRARY_DIR, "~/Videos", "~/Downloads/Video"],
+        "muted": True,
+        "autoAdvance": True,
+        "loopPlaylist": True,
+        "youtubeQuality": "720p",
+        "cacheRetentionDays": 30,
+    }
+
+
+def ensure_dirs():
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        os.makedirs(LIBRARY_DIR, exist_ok=True)
+    except OSError:
+        pass
+
+
+def write_json_atomic(path, value):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def load_config():
+    ensure_dirs()
+    if not os.path.isfile(CONFIG_FILE):
+        try:
+            write_json_atomic(CONFIG_FILE, default_config())
+        except OSError:
+            pass
+    data = read_json(CONFIG_FILE)
+    cfg = default_config()
+    raw_dirs = data.get("directories")
+    dirs = []
+    if isinstance(raw_dirs, list):
+        for item in raw_dirs[:MAX_DIRS]:
+            if not isinstance(item, str):
+                continue
+            item = item.strip()
+            if not item or "\x00" in item or len(item) > 1024:
+                continue
+            path = os.path.abspath(os.path.expanduser(item))
+            if path not in dirs:
+                dirs.append(path)
+    if dirs:
+        cfg["directories"] = dirs
+    for key in ("muted", "autoAdvance", "loopPlaylist"):
+        if isinstance(data.get(key), bool):
+            cfg[key] = data[key]
+    return cfg
+
+
+def state_defaults(cfg):
+    return {
+        "enabled": False,
+        "video": "",
+        "playlist": "all",
+        "previousBackground": "",
+        "muted": bool(cfg.get("muted", True)),
+        "paused": False,
+        "loopPlaylist": bool(cfg.get("loopPlaylist", True)),
+    }
+
+
+def load_state():
+    cfg = load_config()
+    defaults = state_defaults(cfg)
+    if not os.path.isfile(STATE_FILE):
+        try:
+            write_json_atomic(STATE_FILE, defaults)
+        except OSError:
+            pass
+        return defaults
+    data = read_json(STATE_FILE)
+    state = dict(defaults)
+    for key in STATE_BOOL_KEYS:
+        if isinstance(data.get(key), bool):
+            state[key] = data[key]
+    for key in STATE_STRING_KEYS:
+        value = data.get(key)
+        if isinstance(value, str) and "\x00" not in value and len(value) <= MAX_PATH_LEN:
+            state[key] = value
+    if not state["playlist"]:
+        state["playlist"] = "all"
+    return state
+
+
+def write_state(state):
+    write_json_atomic(STATE_FILE, state)
+
+
+def out(value):
+    sys.stdout.write(json.dumps(value, ensure_ascii=False) + "\n")
+
+
+def is_video(path):
+    return os.path.splitext(path)[1].lower() in VIDEO_EXTS
+
+
+def is_image(path):
+    return os.path.splitext(path)[1].lower() in IMAGE_EXTS
+
+
+def clean_name(path):
+    base = os.path.basename(path.rstrip("/")) or path
+    stem = os.path.splitext(base)[0] or base
+    return stem[:256]
+
+
+def video_obj(real_path, display_path):
+    return {"path": real_path, "name": clean_name(display_path)}
+
+
+def scan_tree(root, budget):
+    """Return a list of (real_path, display_path) videos under root."""
+    found = []
+
+    def walk(directory, depth):
+        if budget["truncated"]:
+            return
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name.casefold())
+        except OSError:
+            return
+        subdirs = []
+        for entry in entries:
+            budget["entries"] += 1
+            if budget["entries"] > MAX_ENTRIES:
+                budget["truncated"] = True
+                return
+            name = entry.name
+            if not name or name.startswith("."):
+                continue
+            if "\x00" in name:
+                continue
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=True)
+            except OSError:
+                continue
+            if is_file and is_video(name):
+                if budget["videos"] >= MAX_VIDEOS:
+                    budget["truncated"] = True
+                    return
+                budget["videos"] += 1
+                real = os.path.realpath(entry.path)
+                if len(real) <= MAX_PATH_LEN and is_video(real):
+                    found.append((real, entry.path))
+            elif is_dir and depth < MAX_DEPTH:
+                subdirs.append(entry.path)
+        for sub in subdirs:
+            walk(sub, depth + 1)
+            if budget["truncated"]:
+                return
+
+    walk(root, 0)
+    return found
+
+
+def parse_m3u(path):
+    try:
+        if os.path.getsize(path) > MAX_M3U_BYTES:
+            return []
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return []
+    base = os.path.dirname(path)
+    out_list = []
+    seen = set()
+    for line in lines:
+        if len(out_list) >= MAX_M3U_ENTRIES:
+            break
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        if len(text) > MAX_PATH_LEN or "\x00" in text:
+            continue
+        if text.lower().startswith("file://"):
+            continue
+        text = os.path.expanduser(text)
+        candidate = text if os.path.isabs(text) else os.path.join(base, text)
+        candidate = os.path.abspath(candidate)
+        if not is_video(candidate) or not os.path.isfile(candidate):
+            continue
+        real = os.path.realpath(candidate)
+        if not is_video(real) or real in seen or len(real) > MAX_PATH_LEN:
+            continue
+        seen.add(real)
+        out_list.append(video_obj(real, candidate))
+    return out_list
+
+
+def scan_playlists():
+    cfg = load_config()
+    budget = {"entries": 0, "videos": 0, "truncated": False}
+    all_by_path = {}
+    named = {}
+
+    for root in cfg["directories"]:
+        if not os.path.isdir(root):
+            continue
+        try:
+            root_real = os.path.realpath(root)
+        except OSError:
+            continue
+        items = scan_tree(root, budget)
+        groups = {}
+        for real, display in items:
+            all_by_path.setdefault(real, video_obj(real, display))
+            try:
+                rel = os.path.relpath(display, root)
+            except ValueError:
+                continue
+            parts = rel.split(os.sep)
+            if len(parts) >= 2:
+                sub = parts[0]
+                if not sub or sub.startswith("."):
+                    continue
+                groups.setdefault(sub, {})[real] = video_obj(real, display)
+        for sub, videos in groups.items():
+            if not videos:
+                continue
+            sub_path = os.path.abspath(os.path.join(root, sub))
+            playlist_id = "folder:" + sub_path
+            if playlist_id in named:
+                continue
+            named[playlist_id] = {
+                "id": playlist_id,
+                "name": sub[:128],
+                "videos": sorted(videos.values(), key=lambda v: (v["name"].casefold(), v["path"])),
+            }
+        # Top-level .m3u / .m3u8 playlists in each configured directory.
+        try:
+            entries = sorted(os.scandir(root), key=lambda e: e.name.casefold())
+        except OSError:
+            entries = []
+        for entry in entries:
+            if budget["entries"] > MAX_ENTRIES:
+                break
+            budget["entries"] += 1
+            name = entry.name
+            if not name or name.startswith("."):
+                continue
+            if not name.lower().endswith((".m3u", ".m3u8")):
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=True):
+                    continue
+            except OSError:
+                continue
+            m3u_path = os.path.abspath(entry.path)
+            playlist_id = "m3u:" + m3u_path
+            if playlist_id in named:
+                continue
+            videos = parse_m3u(m3u_path)
+            if not videos:
+                continue
+            named[playlist_id] = {
+                "id": playlist_id,
+                "name": (os.path.splitext(name)[0] or name)[:128],
+                "videos": videos,
+            }
+
+    all_videos = sorted(all_by_path.values(), key=lambda v: (v["name"].casefold(), v["path"]))
+    playlist_list = [{"id": "all", "name": "All videos", "videos": all_videos}]
+    used_names = {"all videos"}
+    for playlist in sorted(named.values(), key=lambda p: (p["name"].casefold(), p["id"])):
+        base_name = playlist["name"]
+        name = base_name
+        suffix = 2
+        while name.casefold() in used_names:
+            name = "%s (%d)" % (base_name, suffix)
+            suffix += 1
+        used_names.add(name.casefold())
+        playlist_list.append({
+            "id": playlist["id"],
+            "name": name,
+            "videos": playlist["videos"],
+        })
+
+    return {
+        "playlists": playlist_list,
+        "libraryDir": LIBRARY_DIR,
+        "configPath": CONFIG_FILE,
+        "directories": cfg["directories"],
+        "autoAdvance": bool(cfg.get("autoAdvance", True)),
+        "truncated": bool(budget["truncated"]),
+        "videoCount": len(all_videos),
+    }
+
+
+def shell_command():
+    candidates = []
+    omarchy = os.environ.get("OMARCHY_PATH", "")
+    if omarchy:
+        candidates.append(os.path.join(omarchy, "bin", "omarchy-shell"))
+    found = shutil.which("omarchy-shell")
+    if found:
+        candidates.append(found)
+    candidates.append("/usr/bin/omarchy-shell")
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return "omarchy-shell"
+
+
+def bg_set_command():
+    candidates = []
+    omarchy = os.environ.get("OMARCHY_PATH", "")
+    if omarchy:
+        candidates.append(os.path.join(omarchy, "bin", "omarchy-theme-bg-set"))
+    found = shutil.which("omarchy-theme-bg-set")
+    if found:
+        candidates.append(found)
+    candidates.append("/usr/bin/omarchy-theme-bg-set")
+    for path in candidates:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return "omarchy-theme-bg-set"
+
+
+def owe_binary():
+    return "/usr/bin/owe" if os.path.exists("/usr/bin/owe") else (shutil.which("owe") or "owe")
+
+
+def pactl_binary():
+    return "/usr/bin/pactl" if os.path.exists("/usr/bin/pactl") else (shutil.which("pactl") or "")
+
+
+def run_capture(argv, timeout=6):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except Exception as exc:
+        class Result:
+            returncode = 1
+            stdout = ""
+            stderr = str(exc)
+        return Result()
+
+
+def resolve_background():
+    try:
+        path = os.path.realpath(BG_LINK)
+        return path if os.path.isfile(path) else ""
+    except OSError:
+        return ""
+
+
+def fallback_still():
+    candidates = []
+    for directory in (THEME_BG_DIR,):
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_file(follow_symlinks=True) and is_image(entry.name) and not entry.name.startswith("."):
+                    candidates.append(os.path.realpath(entry.path))
+            except OSError:
+                continue
+    for path in candidates:
+        if os.path.isfile(path) and is_image(path):
+            return path
+    return ""
+
+
+def set_background(path):
+    result = run_capture([bg_set_command(), path], timeout=25)
+    if result.returncode == 0:
+        return True, ""
+    detail = (result.stderr or result.stdout or "").strip().splitlines()
+    return False, detail[0][:200] if detail else "background command failed"
+
+
+def owe_action(args):
+    return run_capture([owe_binary()] + args, timeout=4)
+
+
+def mute_impl(muted, basename):
+    pactl = pactl_binary()
+    if not pactl:
+        return {"ok": False, "count": 0, "error": "pactl not found"}
+    if not basename:
+        return {"ok": True, "count": 0}
+    result = run_capture([pactl, "-f", "json", "list", "sink-inputs"], timeout=4)
+    if result.returncode != 0 or not result.stdout.strip():
+        return {"ok": False, "count": 0, "error": "cannot list audio streams"}
+    try:
+        items = json.loads(result.stdout)
+    except Exception:
+        return {"ok": False, "count": 0, "error": "invalid audio stream list"}
+    if not isinstance(items, list):
+        items = []
+    count = 0
+    exact = basename + " - mpv"
+    prefix = basename + " - "
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        props = item.get("properties")
+        if not isinstance(props, dict):
+            continue
+        if props.get("application.name") != "mpv":
+            continue
+        media = props.get("media.name")
+        if not isinstance(media, str):
+            continue
+        if media != exact and not media.startswith(prefix):
+            continue
+        index = item.get("index")
+        if not isinstance(index, int):
+            continue
+        r = run_capture([pactl, "set-sink-input-mute", str(index), "1" if muted else "0"], timeout=3)
+        if r.returncode == 0:
+            count += 1
+    return {"ok": True, "count": count}
+
+
+def stream_helper():
+    candidate = os.path.join(os.path.dirname(os.path.realpath(__file__)), "stream")
+    return candidate if os.path.isfile(candidate) else ""
+
+
+def stop_stream():
+    """Stop the mpvpaper streaming renderer (used when video backgrounds are
+    turned off or the plugin is disabled/removed, so it cannot outlive the UI)."""
+    helper = stream_helper()
+    if not helper:
+        return
+    run_capture([sys.executable or "/usr/bin/python3", helper, "stop"], timeout=8)
+
+
+def restore_background():
+    stop_stream()
+    state = load_state()
+    target = state.get("previousBackground", "")
+    if not target or not os.path.isfile(target):
+        target = fallback_still()
+    if not target:
+        return {"ok": False, "error": "no wallpaper to restore"}
+    ok, detail = set_background(target)
+    if not ok:
+        r = owe_action(["set", target])
+        if r.returncode != 0:
+            return {"ok": False, "error": detail or "could not restore wallpaper"}
+    owe_action(["resume"])
+    video = state.get("video", "")
+    if video:
+        mute_impl(False, os.path.basename(video))
+    state["enabled"] = False
+    state["paused"] = False
+    try:
+        write_state(state)
+    except OSError:
+        pass
+    return {"ok": True, "background": target}
+
+
+def cmd_state():
+    state = load_state()
+    out(state)
+    return 0
+
+
+def cmd_set(args):
+    if len(args) < 2 or len(args) % 2 != 0:
+        out({"ok": False, "error": "set needs key value pairs"})
+        return 1
+    state = load_state()
+    for i in range(0, len(args), 2):
+        key = args[i]
+        raw = args[i + 1]
+        if key in STATE_BOOL_KEYS:
+            if raw.lower() in ("true", "1", "yes", "on"):
+                state[key] = True
+            elif raw.lower() in ("false", "0", "no", "off"):
+                state[key] = False
+            else:
+                out({"ok": False, "error": "invalid boolean for " + key})
+                return 1
+        elif key in STATE_STRING_KEYS:
+            if "\x00" in raw or len(raw) > MAX_PATH_LEN:
+                out({"ok": False, "error": "invalid value for " + key})
+                return 1
+            state[key] = raw
+        else:
+            out({"ok": False, "error": "unknown state key"})
+            return 1
+    if not state.get("playlist"):
+        state["playlist"] = "all"
+    try:
+        write_state(state)
+    except OSError as exc:
+        out({"ok": False, "error": str(exc)[:120]})
+        return 1
+    out(state)
+    return 0
+
+
+def cmd_save_previous():
+    current = resolve_background()
+    state = load_state()
+    if current:
+        state["previousBackground"] = current
+        try:
+            write_state(state)
+        except OSError:
+            pass
+        out({"ok": True, "previousBackground": current})
+        return 0
+    out({"ok": False, "previousBackground": state.get("previousBackground", "")})
+    return 0
+
+
+def cmd_set_bg(args):
+    if len(args) != 1:
+        out({"ok": False, "error": "set-bg needs a path"})
+        return 1
+    path = args[0]
+    if not path.startswith("/") or "\x00" in path or len(path) > MAX_PATH_LEN:
+        out({"ok": False, "error": "invalid path"})
+        return 1
+    if not os.path.isfile(path) or not (is_video(path) or is_image(path)):
+        out({"ok": False, "error": "file is not a video or image"})
+        return 1
+    ok, detail = set_background(path)
+    out({"ok": ok, "error": detail})
+    return 0 if ok else 1
+
+
+def cmd_show_still():
+    state = load_state()
+    target = state.get("previousBackground", "")
+    if not target or not os.path.isfile(target):
+        target = fallback_still()
+    if not target:
+        out({"ok": False, "error": "no wallpaper to restore"})
+        return 1
+    stop_stream()
+    ok, detail = set_background(target)
+    if not ok:
+        out({"ok": False, "error": detail or "could not restore wallpaper"})
+        return 1
+    owe_action(["resume"])
+    out({"ok": True, "background": target})
+    return 0
+
+
+def cmd_restore():
+    result = restore_background()
+    out(result)
+    return 0 if result.get("ok") else 1
+
+
+def cmd_mute(args):
+    if len(args) < 1 or args[0] not in ("0", "1"):
+        out({"ok": False, "count": 0, "error": "mute needs 0 or 1"})
+        return 1
+    muted = args[0] == "1"
+    basename = args[1] if len(args) > 1 else ""
+    if basename and ("/" in basename or "\x00" in basename):
+        basename = os.path.basename(basename)
+    result = mute_impl(muted, basename)
+    out(result)
+    return 0
+
+
+def cmd_scan():
+    out(scan_playlists())
+    return 0
+
+
+def cmd_cleanup(args):
+    plugin_id = args[0] if args else "mayank.videobg"
+    state = load_state()
+    if not state.get("enabled"):
+        stop_stream()
+        return 0
+    shell = shell_command()
+    # Give a hot reload or shell restart time to bring the plugin back. If the
+    # plugin is enabled again, leave the video playing untouched.
+    deadline = time.monotonic() + 12.0
+    while time.monotonic() < deadline:
+        time.sleep(2.0)
+        state = load_state()
+        if not state.get("enabled"):
+            return 0
+        result = run_capture([shell, "shell", "listPlugins"], timeout=3)
+        if result.returncode != 0 or not result.stdout.strip():
+            continue
+        try:
+            plugins = json.loads(result.stdout)
+        except Exception:
+            continue
+        if not isinstance(plugins, list):
+            continue
+        found = None
+        for item in plugins:
+            if isinstance(item, dict) and item.get("id") == plugin_id:
+                found = item
+                break
+        if found is not None and found.get("enabled") is True:
+            return 0
+        # The plugin was disabled or removed while the shell is alive: give the
+        # desktop its ordinary wallpaper back.
+        restore_background()
+        return 0
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2:
+        out({"ok": False, "error": "missing command"})
+        return 1
+    cmd = argv[1]
+    args = argv[2:]
+    try:
+        if cmd == "state":
+            return cmd_state()
+        if cmd == "set":
+            return cmd_set(args)
+        if cmd == "save-previous":
+            return cmd_save_previous()
+        if cmd == "set-bg":
+            return cmd_set_bg(args)
+        if cmd == "show-still":
+            return cmd_show_still()
+        if cmd == "restore":
+            return cmd_restore()
+        if cmd == "mute":
+            return cmd_mute(args)
+        if cmd == "scan":
+            return cmd_scan()
+        if cmd == "cleanup":
+            return cmd_cleanup(args)
+    except Exception as exc:
+        out({"ok": False, "error": str(exc)[:200]})
+        return 1
+    out({"ok": False, "error": "unknown command"})
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

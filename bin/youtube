@@ -1,0 +1,1015 @@
+#!/usr/bin/python3
+"""YouTube search, history, playlist and download helper for mayank.videobg.
+
+The search and download flow follows GopherTube:
+  * scrape YouTube's results page and parse ytInitialData (no API key),
+  * use yt-dlp for downloads/metadata and mpv/OWE for playback.
+
+State lives outside the plugin folder:
+  ~/.local/state/omarchy/videobg/history.json
+  ~/.local/state/omarchy/videobg/yt-playlists.json
+  ~/.cache/videobg/youtube/<videoId>.mp4
+"""
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+
+HOME = os.environ.get("HOME", os.path.expanduser("~"))
+STATE_HOME = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state")
+STATE_DIR = os.path.join(STATE_HOME, "omarchy", "videobg")
+HISTORY_FILE = os.path.join(STATE_DIR, "history.json")
+YT_PLAYLISTS_FILE = os.path.join(STATE_DIR, "yt-playlists.json")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+CONFIG_FILE = os.path.join(CONFIG_HOME, "omarchy", "videobg", "config.json")
+CACHE_HOME = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+YT_CACHE_DIR = os.path.join(CACHE_HOME, "videobg", "youtube")
+
+WATCH_URL = "https://www.youtube.com/watch?v="
+PLAYLIST_URL = "https://www.youtube.com/playlist?list="
+USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+PLAYLIST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{10,128}$")
+QUALITY_HEIGHTS = ("360p", "480p", "720p", "1080p", "2160p")
+
+MAX_HISTORY = 100
+MAX_PLAYLISTS = 20
+MAX_PLAYLIST_ENTRIES = 200
+MAX_SEARCH_RESULTS = 15
+MAX_PATH_LEN = 4096
+
+
+def ensure_dirs():
+    for path in (STATE_DIR, YT_CACHE_DIR):
+        try:
+            os.makedirs(path, exist_ok=True)
+        except OSError:
+            pass
+
+
+def write_json_atomic(path, value):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, indent=2, sort_keys=True, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data
+    except Exception:
+        return None
+
+
+def out(value):
+    sys.stdout.write(json.dumps(value, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def load_config():
+    data = read_json(CONFIG_FILE)
+    if not isinstance(data, dict):
+        data = {}
+    quality = data.get("youtubeQuality")
+    if not isinstance(quality, str) or quality not in QUALITY_HEIGHTS:
+        quality = "720p"
+    days = data.get("cacheRetentionDays")
+    if isinstance(days, bool) or not isinstance(days, (int, float)):
+        days = 30
+    days = max(1, min(365, int(days)))
+    return {"youtubeQuality": quality, "cacheRetentionDays": days}
+
+
+def clean_text(value, limit):
+    if not isinstance(value, str):
+        return ""
+    value = re.sub(r"[\x00-\x1f\x7f]+", " ", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value[:limit]
+
+
+def yt_cache_path(video_id):
+    return os.path.join(YT_CACHE_DIR, video_id + ".mp4")
+
+
+def yt_dlp_binary():
+    if os.path.exists("/usr/bin/yt-dlp"):
+        return "/usr/bin/yt-dlp"
+    return shutil.which("yt-dlp") or ""
+
+
+def format_duration(seconds):
+    try:
+        total = int(float(seconds))
+    except Exception:
+        return ""
+    if total < 0:
+        return ""
+    if total >= 3600:
+        return "%d:%02d:%02d" % (total // 3600, (total % 3600) // 60, total % 60)
+    return "%d:%02d" % (total // 60, total % 60)
+
+
+def parse_youtube_url(text):
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    match = re.search(r"https?://[^\s<>\"']+", text)
+    if not match:
+        match = re.search(
+            r"(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/[^\s<>\"']+",
+            text, re.I,
+        )
+    candidate = match.group(0) if match else text
+    candidate = candidate.strip().rstrip(".,;:!?)]}'\"")
+    if not re.match(r"^https?://", candidate, re.I):
+        candidate = "https://" + candidate
+    try:
+        parsed = urllib.parse.urlparse(candidate)
+    except ValueError:
+        return None
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or "/"
+    query = urllib.parse.parse_qs(parsed.query)
+
+    if host in ("youtu.be", "www.youtu.be"):
+        video_id = path.strip("/").split("/")[0] if path.strip("/") else ""
+        if VIDEO_ID_RE.match(video_id):
+            return {
+                "kind": "video",
+                "id": "v:" + video_id,
+                "videoId": video_id,
+                "url": WATCH_URL + video_id,
+            }
+        return None
+
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com",
+                "music.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"):
+        if path.startswith("/watch"):
+            values = query.get("v") or [""]
+            video_id = values[0]
+            if VIDEO_ID_RE.match(video_id):
+                return {
+                    "kind": "video",
+                    "id": "v:" + video_id,
+                    "videoId": video_id,
+                    "url": WATCH_URL + video_id,
+                }
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 2 and parts[0] in ("shorts", "live", "embed", "v"):
+            video_id = parts[1]
+            if VIDEO_ID_RE.match(video_id):
+                return {
+                    "kind": "video",
+                    "id": "v:" + video_id,
+                    "videoId": video_id,
+                    "url": WATCH_URL + video_id,
+                }
+        if path.startswith("/playlist"):
+            values = query.get("list") or [""]
+            playlist_id = values[0]
+            if PLAYLIST_ID_RE.match(playlist_id):
+                return {
+                    "kind": "playlist",
+                    "id": "pl:" + playlist_id,
+                    "playlistId": playlist_id,
+                    "url": PLAYLIST_URL + playlist_id,
+                }
+    return None
+
+
+def canonical_from_id(kind, ident):
+    if kind == "video" and VIDEO_ID_RE.match(ident or ""):
+        return {
+            "kind": "video",
+            "id": "v:" + ident,
+            "videoId": ident,
+            "url": WATCH_URL + ident,
+        }
+    if kind == "playlist" and PLAYLIST_ID_RE.match(ident or ""):
+        return {
+            "kind": "playlist",
+            "id": "pl:" + ident,
+            "playlistId": ident,
+            "url": PLAYLIST_URL + ident,
+        }
+    return None
+
+
+def normalize_history_entry(raw):
+    if not isinstance(raw, dict):
+        return None
+    parsed = None
+    url = raw.get("url")
+    if isinstance(url, str):
+        parsed = parse_youtube_url(url)
+    if not parsed:
+        if raw.get("kind") == "video":
+            parsed = canonical_from_id("video", raw.get("videoId"))
+        elif raw.get("kind") == "playlist":
+            parsed = canonical_from_id("playlist", raw.get("playlistId"))
+    if not parsed:
+        return None
+    entry = {
+        "id": parsed["id"],
+        "kind": parsed["kind"],
+        "url": parsed["url"],
+        "title": clean_text(raw.get("title"), 300),
+        "channel": clean_text(raw.get("channel"), 120),
+        "duration": clean_text(raw.get("duration"), 32),
+        "addedAt": max(0, int(raw.get("addedAt") or 0)),
+        "lastPlayedAt": max(0, int(raw.get("lastPlayedAt") or 0)),
+        "playCount": max(0, int(raw.get("playCount") or 0)),
+    }
+    if parsed["kind"] == "video":
+        entry["videoId"] = parsed["videoId"]
+    else:
+        entry["playlistId"] = parsed["playlistId"]
+    return entry
+
+
+def public_entry(entry):
+    item = dict(entry)
+    if item.get("kind") == "video":
+        vid = item.get("videoId", "")
+        item["path"] = yt_cache_path(vid)
+    return item
+
+
+def load_history():
+    ensure_dirs()
+    raw = read_json(HISTORY_FILE)
+    if isinstance(raw, dict):
+        raw = raw.get("entries")
+    if not isinstance(raw, list):
+        raw = []
+    entries = []
+    seen = set()
+    for item in raw[:MAX_HISTORY * 2]:
+        norm = normalize_history_entry(item)
+        if not norm or norm["id"] in seen:
+            continue
+        seen.add(norm["id"])
+        entries.append(norm)
+        if len(entries) >= MAX_HISTORY:
+            break
+    entries.sort(key=lambda e: (-int(e.get("addedAt", 0)), e["id"]))
+    return entries
+
+
+def save_history(entries):
+    entries = entries[:MAX_HISTORY]
+    write_json_atomic(HISTORY_FILE, {"version": 1, "entries": entries})
+
+
+def public_history(entries=None):
+    if entries is None:
+        entries = load_history()
+    return [public_entry(entry) for entry in entries]
+
+
+def upsert_history(parsed, title=None, channel=None, duration=None,
+                   touch_play=False, added_now=True):
+    entries = load_history()
+    now = int(time.time() * 1000)
+    existing = None
+    for item in entries:
+        if item.get("id") == parsed["id"]:
+            existing = item
+            break
+    if existing:
+        entry = existing
+    else:
+        entry = {
+            "id": parsed["id"],
+            "kind": parsed["kind"],
+            "url": parsed["url"],
+            "title": "",
+            "channel": "",
+            "duration": "",
+            "addedAt": now,
+            "lastPlayedAt": 0,
+            "playCount": 0,
+        }
+        if parsed["kind"] == "video":
+            entry["videoId"] = parsed["videoId"]
+        else:
+            entry["playlistId"] = parsed["playlistId"]
+    entry["url"] = parsed["url"]
+    entry["kind"] = parsed["kind"]
+    if parsed["kind"] == "video":
+        entry["videoId"] = parsed["videoId"]
+        entry.pop("playlistId", None)
+    else:
+        entry["playlistId"] = parsed["playlistId"]
+        entry.pop("videoId", None)
+    if title is not None:
+        cleaned = clean_text(title, 300)
+        if cleaned:
+            entry["title"] = cleaned
+    if channel is not None:
+        cleaned = clean_text(channel, 120)
+        if cleaned:
+            entry["channel"] = cleaned
+    if duration is not None:
+        cleaned = clean_text(duration, 32)
+        if cleaned:
+            entry["duration"] = cleaned
+    if added_now:
+        entry["addedAt"] = now
+    if touch_play:
+        entry["lastPlayedAt"] = now
+        entry["playCount"] = int(entry.get("playCount") or 0) + 1
+    entries = [item for item in entries if item.get("id") != entry["id"]]
+    entries.insert(0, entry)
+    entries.sort(key=lambda e: (-int(e.get("addedAt", 0)), e["id"]))
+    save_history(entries)
+    return entry, load_history()
+
+
+def fetch_oembed(url):
+    endpoint = "https://www.youtube.com/oembed?url=" + urllib.parse.quote(url, safe="") + "&format=json"
+    try:
+        request = urllib.request.Request(endpoint, headers={
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        })
+        with urllib.request.urlopen(request, timeout=5) as response:
+            raw = response.read(65536)
+        data = json.loads(raw.decode("utf-8", "replace"))
+        if isinstance(data, dict):
+            title = clean_text(data.get("title"), 300)
+            author = clean_text(data.get("author_name"), 120)
+            return title, author
+    except Exception:
+        pass
+    return "", ""
+
+
+# ------------------------------------------------------------------- playlists
+
+def normalize_playlist_video(raw):
+    if not isinstance(raw, dict):
+        return None
+    vid = raw.get("videoId")
+    if not isinstance(vid, str) or not VIDEO_ID_RE.match(vid):
+        return None
+    name = clean_text(raw.get("name"), 256)
+    if not name:
+        name = "YouTube video " + vid
+    return {
+        "path": yt_cache_path(vid),
+        "name": name,
+        "kind": "youtube",
+        "videoId": vid,
+        "url": WATCH_URL + vid,
+        "channel": clean_text(raw.get("channel"), 120),
+        "duration": clean_text(raw.get("duration"), 32),
+    }
+
+
+def normalize_playlist(raw):
+    if not isinstance(raw, dict):
+        return None
+    pid = raw.get("playlistId")
+    if not isinstance(pid, str):
+        ident = raw.get("id")
+        if isinstance(ident, str) and ident.startswith("ytpl:"):
+            pid = ident[5:]
+    if not isinstance(pid, str) or not PLAYLIST_ID_RE.match(pid):
+        return None
+    name = clean_text(raw.get("name"), 160) or "YouTube playlist"
+    videos = []
+    seen = set()
+    source_videos = raw.get("videos")
+    if isinstance(source_videos, list):
+        for item in source_videos[:MAX_PLAYLIST_ENTRIES]:
+            norm = normalize_playlist_video(item)
+            if not norm or norm["videoId"] in seen:
+                continue
+            seen.add(norm["videoId"])
+            videos.append(norm)
+    if not videos:
+        return None
+    return {
+        "id": "ytpl:" + pid,
+        "playlistId": pid,
+        "name": name,
+        "kind": "youtube",
+        "source": PLAYLIST_URL + pid,
+        "videos": videos,
+    }
+
+
+def load_playlists():
+    ensure_dirs()
+    raw = read_json(YT_PLAYLISTS_FILE)
+    if isinstance(raw, dict):
+        raw = raw.get("playlists")
+    if not isinstance(raw, list):
+        raw = []
+    playlists = []
+    seen = set()
+    for item in raw[:MAX_PLAYLISTS * 2]:
+        norm = normalize_playlist(item)
+        if not norm or norm["id"] in seen:
+            continue
+        seen.add(norm["id"])
+        playlists.append(norm)
+        if len(playlists) >= MAX_PLAYLISTS:
+            break
+    return playlists
+
+
+def save_playlists(playlists):
+    write_json_atomic(YT_PLAYLISTS_FILE, {"version": 1, "playlists": playlists[:MAX_PLAYLISTS]})
+
+
+# --------------------------------------------------------------------- commands
+
+def cmd_playlists():
+    playlists = load_playlists()
+    out({"ok": True, "playlists": playlists})
+    return 0
+
+
+def cmd_history():
+    out({"ok": True, "history": public_history()})
+    return 0
+
+
+def cmd_link(args):
+    if not args:
+        out({"ok": False, "error": "missing YouTube link"})
+        return 1
+    parsed = parse_youtube_url(" ".join(args))
+    if not parsed:
+        out({"ok": False, "error": "not a supported YouTube link"})
+        return 1
+    entries = load_history()
+    existing = None
+    for item in entries:
+        if item.get("id") == parsed["id"]:
+            existing = item
+            break
+    title = existing.get("title", "") if existing else ""
+    channel = existing.get("channel", "") if existing else ""
+    if not title and parsed["kind"] == "video":
+        fetched_title, fetched_channel = fetch_oembed(parsed["url"])
+        if fetched_title:
+            title = fetched_title
+        if fetched_channel and not channel:
+            channel = fetched_channel
+    entry, updated = upsert_history(
+        parsed,
+        title=title if title else None,
+        channel=channel if channel else None,
+        added_now=True,
+    )
+    out({
+        "ok": True,
+        "entry": public_entry(entry),
+        "history": public_history(updated),
+    })
+    return 0
+
+
+def cmd_remember(args):
+    if not args or not VIDEO_ID_RE.match(args[0]):
+        out({"ok": False, "error": "invalid video id"})
+        return 1
+    vid = args[0]
+    title = args[1] if len(args) > 1 else ""
+    channel = args[2] if len(args) > 2 else ""
+    duration = args[3] if len(args) > 3 else ""
+    parsed = canonical_from_id("video", vid)
+    if not title:
+        fetched_title, fetched_channel = fetch_oembed(parsed["url"])
+        if fetched_title:
+            title = fetched_title
+        if fetched_channel and not channel:
+            channel = fetched_channel
+    entry, updated = upsert_history(
+        parsed,
+        title=title,
+        channel=channel,
+        duration=duration,
+        touch_play=False,
+        added_now=True,
+    )
+    out({
+        "ok": True,
+        "entry": public_entry(entry),
+        "history": public_history(updated),
+    })
+    return 0
+
+
+def cmd_touch(args):
+    if not args or not VIDEO_ID_RE.match(args[0]):
+        out({"ok": False, "error": "invalid video id"})
+        return 1
+    vid = args[0]
+    title = args[1] if len(args) > 1 else ""
+    channel = args[2] if len(args) > 2 else ""
+    duration = args[3] if len(args) > 3 else ""
+    parsed = canonical_from_id("video", vid)
+    entries = load_history()
+    existing = None
+    for item in entries:
+        if item.get("id") == parsed["id"]:
+            existing = item
+            break
+    now = int(time.time() * 1000)
+    if existing:
+        existing["lastPlayedAt"] = now
+        existing["playCount"] = int(existing.get("playCount") or 0) + 1
+        if not existing.get("title") and clean_text(title, 300):
+            existing["title"] = clean_text(title, 300)
+        if not existing.get("channel") and clean_text(channel, 120):
+            existing["channel"] = clean_text(channel, 120)
+        if not existing.get("duration") and clean_text(duration, 32):
+            existing["duration"] = clean_text(duration, 32)
+        save_history(entries)
+        out({"ok": True, "history": public_history(entries)})
+        return 0
+    entry, updated = upsert_history(
+        parsed,
+        title=title,
+        channel=channel,
+        duration=duration,
+        touch_play=True,
+        added_now=True,
+    )
+    out({"ok": True, "entry": public_entry(entry), "history": public_history(updated)})
+    return 0
+
+
+def cmd_prune():
+    cfg = load_config()
+    days = cfg["cacheRetentionDays"]
+    cutoff_ms = int(time.time() * 1000) - days * 24 * 60 * 60 * 1000
+    ensure_dirs()
+    history = load_history()
+    last_played = {}
+    for item in history:
+        if item.get("kind") == "video":
+            vid = item.get("videoId")
+            last = int(item.get("lastPlayedAt") or 0)
+            if isinstance(vid, str) and last > 0:
+                last_played[vid] = max(last_played.get(vid, 0), last)
+    removed_files = 0
+    removed_bytes = 0
+    kept = 0
+    try:
+        names = sorted(os.listdir(YT_CACHE_DIR))
+    except OSError:
+        names = []
+    for name in names:
+        path = os.path.join(YT_CACHE_DIR, name)
+        try:
+            if not os.path.isfile(path):
+                continue
+            st = os.stat(path)
+        except OSError:
+            continue
+        vid = name.split(".", 1)[0]
+        played_at = last_played.get(vid, 0) if VIDEO_ID_RE.match(vid) else 0
+        if played_at <= 0:
+            played_at = int(max(st.st_mtime, st.st_atime) * 1000)
+        if played_at < cutoff_ms:
+            try:
+                os.unlink(path)
+                removed_files += 1
+                removed_bytes += st.st_size
+            except OSError:
+                pass
+        else:
+            kept += 1
+    out({
+        "ok": True,
+        "removedFiles": removed_files,
+        "removedBytes": removed_bytes,
+        "remainingFiles": kept,
+        "retentionDays": days,
+    })
+    return 0
+
+
+def cmd_remove(args):
+    if not args:
+        out({"ok": False, "error": "missing history id"})
+        return 1
+    target = args[0]
+    entries = load_history()
+    kept = [item for item in entries if item.get("id") != target]
+    save_history(kept)
+    out({"ok": True, "history": public_history(kept)})
+    return 0
+
+
+def parse_renderer_text(node):
+    if not isinstance(node, dict):
+        return ""
+    if isinstance(node.get("simpleText"), str):
+        return clean_text(node.get("simpleText"), 400)
+    runs = node.get("runs")
+    if isinstance(runs, list):
+        parts = []
+        for run in runs:
+            if isinstance(run, dict) and isinstance(run.get("text"), str):
+                parts.append(run["text"])
+        return clean_text("".join(parts), 400)
+    return ""
+
+
+def parse_video_renderer(renderer):
+    if not isinstance(renderer, dict):
+        return None
+    vid = renderer.get("videoId")
+    if not isinstance(vid, str) or not VIDEO_ID_RE.match(vid):
+        return None
+    title = parse_renderer_text(renderer.get("title"))
+    if not title:
+        title = parse_renderer_text(renderer.get("headline"))
+    if not title:
+        return None
+    channel = ""
+    for key in ("longBylineText", "ownerText", "shortBylineText"):
+        channel = parse_renderer_text(renderer.get(key))
+        if channel:
+            break
+    duration = parse_renderer_text(renderer.get("lengthText"))
+    views = parse_renderer_text(renderer.get("viewCountText"))
+    if not views:
+        views = parse_renderer_text(renderer.get("shortViewCountText"))
+    published = parse_renderer_text(renderer.get("publishedTimeText"))
+    return {
+        "videoId": vid,
+        "url": WATCH_URL + vid,
+        "title": title[:300],
+        "channel": channel[:120],
+        "duration": duration[:32],
+        "views": views[:64],
+        "published": published[:64],
+    }
+
+
+def extract_search_videos(page, limit):
+    match = re.search(r"var ytInitialData\s*=\s*(\{.*?\});", page, re.S)
+    if not match:
+        match = re.search(r"ytInitialData\s*=\s*(\{.*?\});", page, re.S)
+    if not match:
+        return []
+    try:
+        root = json.loads(match.group(1))
+    except Exception:
+        return []
+    videos = []
+    seen = set()
+    # Iterative depth-first walk preserving document order.
+    stack = [root]
+    visited = 0
+    while stack and len(videos) < limit:
+        node = stack.pop()
+        visited += 1
+        if visited > 60000:
+            break
+        if isinstance(node, dict):
+            for key in ("videoRenderer", "compactVideoRenderer"):
+                renderer = node.get(key)
+                if isinstance(renderer, dict):
+                    video = parse_video_renderer(renderer)
+                    if video and video["videoId"] not in seen:
+                        seen.add(video["videoId"])
+                        videos.append(video)
+                        if len(videos) >= limit:
+                            break
+            if len(videos) >= limit:
+                break
+            values = list(node.values())
+            for value in reversed(values):
+                if isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            for item in reversed(node):
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return videos
+
+
+def cmd_search(args):
+    query = clean_text(" ".join(args), 200)
+    if not query:
+        out({"ok": False, "error": "empty search query"})
+        return 1
+    url = ("https://www.youtube.com/results?search_query="
+           + urllib.parse.quote(query) + "&sp=EgIQAQ%253D%253D&hl=en&gl=US")
+    try:
+        request = urllib.request.Request(url, headers={
+            "User-Agent": USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept": "text/html,application/xhtml+xml",
+        })
+        with urllib.request.urlopen(request, timeout=9) as response:
+            raw = response.read(4_000_001)
+        if len(raw) > 4_000_000:
+            raw = raw[:4_000_000]
+        page = raw.decode("utf-8", "replace")
+    except Exception:
+        out({"ok": False, "error": "YouTube search request failed"})
+        return 1
+    results = extract_search_videos(page, MAX_SEARCH_RESULTS)
+    out({"ok": True, "query": query, "results": results})
+    return 0
+
+
+def update_history_playlist_title(playlist_id, title):
+    entries = load_history()
+    changed = False
+    for item in entries:
+        if item.get("id") == "pl:" + playlist_id and title:
+            if item.get("title", "") != title:
+                item["title"] = title
+                changed = True
+    if changed:
+        save_history(entries)
+    return entries
+
+
+def cmd_playlist(args):
+    if not args:
+        out({"ok": False, "error": "missing playlist link or id"})
+        return 1
+    token = " ".join(args).strip()
+    parsed = parse_youtube_url(token)
+    if parsed and parsed.get("kind") == "playlist":
+        pid = parsed["playlistId"]
+    elif PLAYLIST_ID_RE.match(token):
+        pid = token
+    else:
+        out({"ok": False, "error": "not a supported YouTube playlist link"})
+        return 1
+    ytdlp = yt_dlp_binary()
+    if not ytdlp:
+        out({"ok": False, "error": "yt-dlp is not installed"})
+        return 1
+    url = PLAYLIST_URL + pid
+    try:
+        result = subprocess.run(
+            [ytdlp, "--no-warnings", "--flat-playlist", "--playlist-end",
+             str(MAX_PLAYLIST_ENTRIES), "-J", url],
+            capture_output=True, text=True, timeout=35,
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired:
+        out({"ok": False, "error": "playlist request timed out"})
+        return 1
+    except Exception as exc:
+        out({"ok": False, "error": clean_text(str(exc), 160)})
+        return 1
+    if result.returncode != 0:
+        detail = clean_text((result.stderr or "").strip().splitlines()[-1] if (result.stderr or "").strip() else "", 160)
+        out({"ok": False, "error": detail or "could not load playlist"})
+        return 1
+    try:
+        data = json.loads(result.stdout)
+    except Exception:
+        out({"ok": False, "error": "invalid playlist response"})
+        return 1
+    if not isinstance(data, dict):
+        out({"ok": False, "error": "invalid playlist response"})
+        return 1
+    title = clean_text(data.get("title"), 160) or "YouTube playlist"
+    source_entries = data.get("entries")
+    if not isinstance(source_entries, list):
+        source_entries = []
+    videos = []
+    seen = set()
+    for entry in source_entries[:MAX_PLAYLIST_ENTRIES]:
+        if not isinstance(entry, dict):
+            continue
+        vid = entry.get("id")
+        if not isinstance(vid, str) or not VIDEO_ID_RE.match(vid):
+            continue
+        if vid in seen:
+            continue
+        seen.add(vid)
+        name = clean_text(entry.get("title"), 256) or ("YouTube video " + vid)
+        channel = clean_text(entry.get("channel") or entry.get("uploader"), 120)
+        duration = format_duration(entry.get("duration"))
+        videos.append({
+            "path": yt_cache_path(vid),
+            "name": name,
+            "kind": "youtube",
+            "videoId": vid,
+            "url": WATCH_URL + vid,
+            "channel": channel,
+            "duration": duration,
+        })
+    if not videos:
+        out({"ok": False, "error": "no videos found in playlist"})
+        return 1
+    playlist = {
+        "id": "ytpl:" + pid,
+        "playlistId": pid,
+        "name": title,
+        "kind": "youtube",
+        "source": url,
+        "videos": videos,
+    }
+    playlists = [item for item in load_playlists() if item.get("id") != playlist["id"]]
+    playlists.insert(0, playlist)
+    save_playlists(playlists[:MAX_PLAYLISTS])
+    history_entries = update_history_playlist_title(pid, title)
+    out({
+        "ok": True,
+        "playlist": playlist,
+        "history": public_history(history_entries),
+    })
+    return 0
+
+
+def cmd_download(args):
+    def emit_result(ok, **kwargs):
+        payload = {"ok": ok}
+        payload.update(kwargs)
+        sys.stdout.write("RESULT:" + json.dumps(payload, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+    if not args or not VIDEO_ID_RE.match(args[0]):
+        emit_result(False, error="invalid video id")
+        return 1
+    vid = args[0]
+    ensure_dirs()
+    path = yt_cache_path(vid)
+    try:
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            emit_result(True, path=path, videoId=vid, cached=True)
+            return 0
+    except OSError:
+        pass
+    ytdlp = yt_dlp_binary()
+    if not ytdlp:
+        emit_result(False, error="yt-dlp is not installed")
+        return 1
+    cfg = load_config()
+    height = int(cfg["youtubeQuality"][:-1])
+    fmt = (
+        "bv*[height<=%(h)d][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/"
+        "bv*[height<=%(h)d][ext=mp4]+ba[ext=m4a]/"
+        "b[height<=%(h)d][ext=mp4]/"
+        "bv*[height<=%(h)d]+ba/b[height<=%(h)d]/b"
+    ) % {"h": height}
+    url = WATCH_URL + vid
+    cmd = [
+        ytdlp, "--no-warnings", "--newline", "--no-playlist",
+        "--socket-timeout", "15", "-f", fmt,
+        "--merge-output-format", "mp4", "-o", path, url,
+    ]
+
+    def handle_signal(signum, frame):
+        raise SystemExit(1)
+
+    try:
+        signal.signal(signal.SIGTERM, handle_signal)
+        signal.signal(signal.SIGINT, handle_signal)
+    except Exception:
+        pass
+    child = None
+    last_percent = -1
+    tail_lines = []
+    try:
+        child = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", bufsize=1,
+        )
+        if child.stdout is not None:
+            for line in child.stdout:
+                text = line.rstrip("\r\n")
+                if text:
+                    tail_lines.append(text[:240])
+                    if len(tail_lines) > 6:
+                        tail_lines.pop(0)
+                match = re.search(r"(\d{1,3}(?:\.\d+)?)%", text)
+                if match and "[download]" in text:
+                    try:
+                        value = float(match.group(1))
+                    except ValueError:
+                        value = 0.0
+                    value = max(0.0, min(100.0, value))
+                    rounded = int(value)
+                    if rounded != last_percent:
+                        last_percent = rounded
+                        sys.stdout.write("PROGRESS:%d\n" % rounded)
+                        sys.stdout.flush()
+        rc = child.wait()
+    except BaseException:
+        try:
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=3)
+                except Exception:
+                    child.kill()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            if child is not None and child.poll() is None:
+                child.terminate()
+        except Exception:
+            pass
+
+    if rc != 0:
+        detail = ""
+        for line in reversed(tail_lines):
+            if line and not line.startswith("[download]"):
+                detail = clean_text(line, 180)
+                break
+        emit_result(False, error=detail or "download failed")
+        return 1
+
+    if not os.path.isfile(path):
+        try:
+            for name in sorted(os.listdir(YT_CACHE_DIR)):
+                if (name.startswith(vid + ".") and not name.endswith((".part", ".ytdl", ".temp"))
+                        and os.path.splitext(name)[1].lower() in (".mp4", ".mkv", ".webm", ".mov")):
+                    candidate = os.path.join(YT_CACHE_DIR, name)
+                    if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+                        os.replace(candidate, path)
+                        break
+        except OSError:
+            pass
+    if not os.path.isfile(path) or os.path.getsize(path) <= 0:
+        emit_result(False, error="download finished without a video file")
+        return 1
+    emit_result(True, path=path, videoId=vid, cached=False)
+    return 0
+
+
+def main(argv):
+    if len(argv) < 2:
+        out({"ok": False, "error": "missing command"})
+        return 1
+    cmd = argv[1]
+    args = argv[2:]
+    try:
+        if cmd == "history":
+            return cmd_history()
+        if cmd == "link":
+            return cmd_link(args)
+        if cmd == "remember":
+            return cmd_remember(args)
+        if cmd == "touch":
+            return cmd_touch(args)
+        if cmd == "prune":
+            return cmd_prune()
+        if cmd == "remove":
+            return cmd_remove(args)
+        if cmd == "search":
+            return cmd_search(args)
+        if cmd == "playlist":
+            return cmd_playlist(args)
+        if cmd == "playlists":
+            return cmd_playlists()
+        if cmd == "download":
+            return cmd_download(args)
+    except Exception as exc:
+        if cmd == "download":
+            sys.stdout.write("RESULT:" + json.dumps({"ok": False, "error": clean_text(str(exc), 200)}, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        else:
+            out({"ok": False, "error": clean_text(str(exc), 200)})
+        return 1
+    out({"ok": False, "error": "unknown command"})
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
