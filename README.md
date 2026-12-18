@@ -78,23 +78,44 @@ and [bin/NVpaper-LICENSE](bin/NVpaper-LICENSE) in this repository.
 
 ## Installation
 
-Clone directly into Omarchy's plugin directory so the plugin id
-(`mayank.videobg`) and binary lookup paths match:
+Install through the Omarchy plugin marketplace
+([plugins.omarchy.org](https://plugins.omarchy.org)) or with Omarchy's plugin
+manager:
 
 ```sh
-git clone https://github.com/mayankmohan1992/omarchy-videobg.git \
-  ~/.config/omarchy/plugins/mayank.videobg
-chmod +x ~/.config/omarchy/plugins/mayank.videobg/bin/*
+omarchy plugin add https://github.com/mayankmohan1992/omarchy-videobg.git --enable
 ```
 
-Omarchy Shell discovers the plugin from `manifest.json`; reload plugins or
-restart `omarchy-shell` if the icon does not appear in the top bar. The icon is
-in the right section next to the system tray. Optional keybinding for the
-picker:
+Omarchy copies the repository into `~/.config/omarchy/plugins/mayank.videobg/`,
+checks `manifest.json`, and keeps prebuilt executables in `bin/`. Omarchy Shell
+discovers the plugin from `manifest.json`; reload plugins or restart
+`omarchy-shell` if the icon does not appear in the top bar. The icon is in the
+right section next to the system tray. Optional keybinding for the picker:
 
 ```lua
 -- ~/.config/hypr/bindings.lua
 o.bind("SUPER + ALT + V", "Video background panel", "omarchy-shell videobg show")
+```
+
+For a manual install, copy the repository contents into
+`~/.config/omarchy/plugins/mayank.videobg/` and ensure everything in `bin/` is
+executable.
+
+## Removal
+
+Disable and remove the plugin with Omarchy's plugin manager:
+
+```sh
+omarchy plugin remove mayank.videobg
+```
+
+This disables the plugin, stops playback, restores the previous wallpaper, and
+removes the plugin checkout (hand-made folders without a git repo are moved to a
+timestamped backup). To also erase the plugin's saved state, history, and old
+cached downloads:
+
+```sh
+rm -rf ~/.config/omarchy/videobg ~/.local/state/omarchy/videobg ~/.cache/videobg
 ```
 
 On first use the plugin creates:
@@ -260,16 +281,14 @@ done
 
 ### Updating the bundled renderer
 
-Build the companion repository and install the binary atomically (atomic
-replace avoids `ETXTBSY` while the renderer is running):
+`bin/nvpaper` is the release binary from the companion
+[videobg-pure](https://github.com/mayankmohan1992/videobg-pure) repository
+(have a look at its README for build instructions). To update it, replace the
+binary atomically while the renderer may be running:
 
 ```sh
-git clone https://github.com/mayankmohan1992/videobg-pure.git
-cd videobg-pure && cargo build --release
-cp target/release/nvpaper ~/.config/omarchy/plugins/mayank.videobg/bin/.nvpaper.new
-chmod 755 ~/.config/omarchy/plugins/mayank.videobg/bin/.nvpaper.new
-mv -f ~/.config/omarchy/plugins/mayank.videobg/bin/.nvpaper.new \
-      ~/.config/omarchy/plugins/mayank.videobg/bin/nvpaper
+install -m755 /path/to/new/nvpaper bin/.nvpaper.new
+mv -f bin/.nvpaper.new bin/nvpaper
 ```
 
 ## Resource usage

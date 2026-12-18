@@ -20,6 +20,9 @@ BarWidget {
   readonly property bool backgroundOn: root.videoState.enabled === true
   readonly property bool backgroundPaused: root.videoState.paused === true
 
+  // BarIconButton follows the bar's vertical/horizontal slot sizing.
+  readonly property bool verticalLayout: root.vertical === true
+
   visible: true
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
