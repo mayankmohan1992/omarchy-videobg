@@ -45,7 +45,7 @@ fn load_config() -> (String, u64) {
     if !QUALITY_HEIGHTS.contains(&quality.as_str()) {
         quality = "720p".into();
     }
-    let cache_mb = value_int(data.get("streamCacheMb")).clamp(8, 2048) as u64;
+    let cache_mb = if data.contains_key("streamCacheMb") { value_int(data.get("streamCacheMb")).clamp(8, 2048) as u64 } else { 16 };
     (quality, cache_mb)
 }
 

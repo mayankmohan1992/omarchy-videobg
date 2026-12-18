@@ -29,7 +29,7 @@ pub fn default_config() -> Value {
         "loopPlaylist": true,
         "youtubeQuality": "720p",
         "cacheRetentionDays": 30,
-        "streamCacheMb": 64,
+        "streamCacheMb": 16,
     })
 }
 

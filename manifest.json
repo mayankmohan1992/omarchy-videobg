@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "mayank.videobg",
   "name": "Video Background",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "author": "Mayank Mohan",
   "license": "MIT",
   "description": "Plays local videos with OWE and streams YouTube videos/playlists directly as the desktop background with mpvpaper/yt-dlp (prefetched direct URLs for fast start), plus live YouTube search, pasted-link history suggestions, automatic 30-day cache cleanup, pause, mute and wallpaper restore.",

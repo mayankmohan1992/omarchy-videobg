@@ -20,12 +20,13 @@ control panel in the bottom-right corner of the desktop.
 GPLv3; license in `bin/MPVPAPER-LICENSE`) so no system package or sudo install
 is needed.
 
-The three helpers (`bin/videobg`, `bin/youtube`, `bin/stream`) are one small
-Rust binary (`bin/videobg-helper`, source in `helper/`) dispatched by
-the name it is invoked as. They keep the shell responsive: a status poll costs
-under a millisecond instead of ~50 ms of Python startup, and launch uses a few
-MB instead of 20–37 MB per transient process. To rebuild after editing
-`helper/src/`: `cd helper && cargo build --release && cp target/release/videobg-helper ../bin/`.
+The three helpers (`bin/videobg`, `bin/youtube`, `bin/stream`) are the same
+small Rust binary (source in `helper/`) installed under three names and
+dispatched by the name it is invoked as (the plugin validator rejects
+symlinks). They keep the shell responsive: a status poll costs under a
+millisecond instead of ~50 ms of Python startup, and launch uses a few MB
+instead of 20–37 MB per transient process. To rebuild after editing
+`helper/src/`: `cd helper && cargo build --release && for n in videobg youtube stream; do cp target/release/videobg-helper ../bin/$n; done`.
 
 ## Using the panel
 
@@ -110,7 +111,7 @@ picker.
   "loopPlaylist": true,
   "youtubeQuality": "720p",
   "cacheRetentionDays": 30,
-  "streamCacheMb": 64
+  "streamCacheMb": 16
 }
 ```
 
@@ -125,9 +126,12 @@ picker.
   H.264/MP4 + AAC for hardware decode. Resolution time is roughly the same
   across these heights (the `android_vr` client is faster but only offers
   combined 360p; the default client is used for quality).
-- `streamCacheMb` (default `64`, range 8–2048): mpv demuxer cache cap for the
+- `streamCacheMb` (default `16`, range 8–2048): mpv demuxer cache cap for the
   streaming background (`--demuxer-max-bytes`); the back-cache gets a quarter
-  of it. Lower uses less for long streams; higher buffers more on flaky links.
+  of it. Measured PSS on a 720p stream: 64→424 MB, 16→378 MB, 8→370 MB, 4→366 MB.
+  Default trades ~46 MB less resident memory for ~20–40 s of buffered video at
+  720p; set `8` if you want ~8 MB more back and have a solid link, or `64` on
+  a flaky connection.
 - `cacheRetentionDays` (default `30`): our YouTube cache is pruned at startup
   and once a day. Any file under `~/.cache/videobg/youtube/` whose video was
   not played in that many days (based on last-played time in history, or file
