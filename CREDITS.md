@@ -35,7 +35,7 @@ inspiration and technique.
 | **nvpaper** | [Yurzi/nvpaper](https://github.com/Yurzi/nvpaper) | MIT | Upstream pure-Rust video wallpaper renderer: layer-shell Wayland client, Vulkan-Video H.264 decode, `gpu-video` fork, initial safety model |
 | **waywallen** | [waywallen/waywallen](https://github.com/waywallen/waywallen) | MIT | Reference `zwlr_layer_shell_v1` client and Vulkan DMA-BUF export approach used by upstream `nvpaper` |
 | **gpu-video / Smelter** | [software-mansion/smelter](https://github.com/software-mansion/smelter) | MIT | Vendored `gpu-video` 0.4.0 Vulkan-Video decoder crate, patched with DMA-BUF export and a pure-Rust Vulkan allocator |
-| **mpvpaper** | [GhostNaN/mpvpaper](https://github.com/GhostNaN/mpvpaper) | GPL-3.0 | Original video-wallpaper daemon; bundled as `bin/mpvpaper` legacy fallback |
+| **mpvpaper** | [GhostNaN/mpvpaper](https://github.com/GhostNaN/mpvpaper) | GPL-3.0 | Original video-wallpaper daemon; optional user-supplied legacy fallback (not bundled) |
 
 `videobg-pure` adds HTTP Range streaming with prefetch, lazy progressive and
 fragmented/DASH MP4 demuxing, Symphonia AAC audio via ALSA/PipeWire,
@@ -44,20 +44,17 @@ mpv-compatible IPC, pause/hot-`loadfile`, Wayland buffer lifecycle fixes,
 `HOST_CACHED` readback tuning. See the renderer repository's `README.md`,
 `CREDITS.md`, and `AUDIT.md` for full details.
 
-## Bundled legacy fallback (`bin/mpvpaper`)
+## Optional legacy fallback (`mpvpaper`, not bundled)
 
 - **Repository:** [GhostNaN/mpvpaper](https://github.com/GhostNaN/mpvpaper)
-- **License:** GPL-3.0 — full text included at
-  [`bin/MPVPAPER-LICENSE`](bin/MPVPAPER-LICENSE).
-- **Role:** optional legacy libmpv renderer selected with
-  `"streamRenderer": "mpvpaper"` in config. The default renderer is `nvpaper`.
+- **License:** GPL-3.0
+- **Role:** historical renderer and optional user-supplied fallback selected
+  with `"streamRenderer": "mpvpaper"` in config.
 
-`bin/mpvpaper` is a prebuilt binary of mpvpaper (with the local rendering
-swaps/workaround described in the plugin history). Because GPL-3.0 applies to
-this binary, redistributors must comply with GPL-3.0 and make the corresponding
-source available from the upstream repository (including any local
-modifications). If you only distribute the default pure-Rust setup, you may
-remove `bin/mpvpaper`; `nvpaper` does not use it.
+No `mpvpaper` binary is shipped in this repository. Users who want that
+fallback can build or install GhostNaN/mpvpaper themselves, place it at
+`bin/mpvpaper`, and comply with its GPL-3.0 license. The default renderer is
+the pure-Rust `nvpaper` binary.
 
 ## Platform
 
@@ -82,6 +79,5 @@ remove `bin/mpvpaper`; `nvpaper` does not use it.
 | Component | License | Where |
 |---|---|---|
 | This Omarchy plugin (QML, helper source, manifest) | MIT | [LICENSE](LICENSE) |
-| `bin/nvpaper` / videobg-pure | MIT (upstream nvpaper MIT; gpu-video MIT) | [bin/NVpaper-LICENSE](bin/NVpaper-LICENSE) |
-| `bin/mpvpaper` | GPL-3.0 | [bin/MPVPAPER-LICENSE](bin/MPVPAPER-LICENSE) |
+| `bin/nvpaper` / videobg-pure | MIT (upstream nvpaper MIT; gpu-video MIT) | [bin/NVpaper-LICENSE](bin/NVpaper-LICENSE); provenance in [BINARY-PROVENANCE.md](BINARY-PROVENANCE.md) |
 | GopherTube | (inspiration/reference only; not vendored) | https://github.com/krishnassh/gophertube |

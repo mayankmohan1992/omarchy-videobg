@@ -5,7 +5,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -312,15 +313,53 @@ pub struct Capture {
     pub code: i32,
     pub stdout: String,
     pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
 }
 
 impl Capture {
     pub fn failed(msg: &str) -> Self {
-        Capture { code: 1, stdout: String::new(), stderr: msg.to_string() }
+        Capture {
+            code: 1,
+            stdout: String::new(),
+            stderr: msg.to_string(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
     }
 }
 
-pub fn run_capture(argv: &[String], timeout_s: f64) -> Capture {
+const DEFAULT_STDOUT_LIMIT: usize = 8 * 1024 * 1024;
+const DEFAULT_STDERR_LIMIT: usize = 256 * 1024;
+
+fn read_bounded<R: Read>(mut pipe: R, limit: usize, truncated: &AtomicBool) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(limit.min(64 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = limit.saturating_sub(buf.len());
+                if n > room {
+                    buf.extend_from_slice(&chunk[..room]);
+                    truncated.store(true, Ordering::Relaxed);
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn run_capture_limited(
+    argv: &[String],
+    timeout_s: f64,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Capture {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match cmd.spawn() {
@@ -329,23 +368,28 @@ pub fn run_capture(argv: &[String], timeout_s: f64) -> Capture {
     };
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let stdout_truncated = Arc::new(AtomicBool::new(false));
+    let stderr_truncated = Arc::new(AtomicBool::new(false));
+    let out_flag = stdout_truncated.clone();
+    let err_flag = stderr_truncated.clone();
     let out_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .map(|p| read_bounded(p, max_stdout, &out_flag))
+            .unwrap_or_default()
     });
     let err_thread = thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = p.read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .map(|p| read_bounded(p, max_stderr, &err_flag))
+            .unwrap_or_default()
     });
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.05));
     let mut timed_out = false;
     let status = loop {
+        if stdout_truncated.load(Ordering::Relaxed) || stderr_truncated.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
             Ok(None) => {
@@ -362,12 +406,26 @@ pub fn run_capture(argv: &[String], timeout_s: f64) -> Capture {
     };
     let out_buf = out_thread.join().unwrap_or_default();
     let err_buf = err_thread.join().unwrap_or_default();
-    let code = if timed_out { 124 } else { status.and_then(|s| s.code()).unwrap_or(1) };
+    let stdout_over = stdout_truncated.load(Ordering::Relaxed);
+    let stderr_over = stderr_truncated.load(Ordering::Relaxed);
+    let code = if timed_out {
+        124
+    } else if stdout_over || stderr_over {
+        125
+    } else {
+        status.and_then(|s| s.code()).unwrap_or(1)
+    };
     Capture {
         code,
         stdout: String::from_utf8_lossy(&out_buf).to_string(),
         stderr: String::from_utf8_lossy(&err_buf).to_string(),
+        stdout_truncated: stdout_over,
+        stderr_truncated: stderr_over,
     }
+}
+
+pub fn run_capture(argv: &[String], timeout_s: f64) -> Capture {
+    run_capture_limited(argv, timeout_s, DEFAULT_STDOUT_LIMIT, DEFAULT_STDERR_LIMIT)
 }
 
 pub fn which(name: &str) -> Option<String> {
@@ -515,16 +573,17 @@ pub fn curl_get(url: &str, headers: &[(&str, &str)], timeout_s: f64, max_bytes: 
         argv.push(format!("{}: {}", k, v));
     }
     argv.push(url.to_string());
-    let cap = run_capture(&argv, timeout_s + 2.0);
+    let cap = run_capture_limited(&argv, timeout_s + 2.0, max_bytes, DEFAULT_STDERR_LIMIT);
+    if cap.stdout_truncated {
+        return Err(format!("response exceeded {} bytes", max_bytes));
+    }
+    if cap.stderr_truncated {
+        return Err(format!("stderr exceeded {} bytes", DEFAULT_STDERR_LIMIT));
+    }
     if cap.code != 0 {
         return Err(cap.stderr);
     }
-    let bytes = cap.stdout.into_bytes();
-    if bytes.len() > max_bytes {
-        Ok(bytes[..max_bytes].to_vec())
-    } else {
-        Ok(bytes)
-    }
+    Ok(cap.stdout.into_bytes())
 }
 
 // ---------------------------------------------------------------- file locks
@@ -611,4 +670,57 @@ pub fn write_file_atomic_plain(path: &str, content: &str) -> std::io::Result<()>
 
 pub fn map_get_vec(map: &Map<String, Value>, key: &str) -> Vec<Value> {
     map.get(key).and_then(|v| v.as_array()).cloned().unwrap_or_default()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh(script: &str) -> Vec<String> {
+        vec!["/bin/sh".into(), "-c".into(), script.into()]
+    }
+
+    #[test]
+    fn capture_normal_output() {
+        let cap = run_capture_limited(&sh("printf out; printf err >&2"), 2.0, 1024, 1024);
+        assert_eq!(cap.code, 0);
+        assert_eq!(cap.stdout, "out");
+        assert_eq!(cap.stderr, "err");
+        assert!(!cap.stdout_truncated && !cap.stderr_truncated);
+    }
+
+    #[test]
+    fn stdout_is_bounded_while_reading() {
+        let started = Instant::now();
+        let cap = run_capture_limited(
+            &sh("head -c 1000000 /dev/zero; sleep 30"),
+            5.0,
+            4096,
+            4096,
+        );
+        assert!(stdout_truncated(&cap));
+        assert_eq!(cap.code, 125);
+        assert!(cap.stdout.len() <= 4096);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stderr_is_bounded_while_reading() {
+        let started = Instant::now();
+        let cap = run_capture_limited(
+            &sh("head -c 1000000 /dev/zero >&2; sleep 30"),
+            5.0,
+            4096,
+            4096,
+        );
+        assert!(cap.stderr_truncated);
+        assert_eq!(cap.code, 125);
+        assert!(cap.stderr.len() <= 4096);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    fn stdout_truncated(cap: &Capture) -> bool {
+        cap.stdout_truncated
+    }
 }
